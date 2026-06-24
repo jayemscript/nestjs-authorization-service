@@ -54,18 +54,19 @@
 ```
  applications
       │
-      ├──► roles
+      ├──► roles (parent_role_id → self-referencing for inheritance)
       │       │
-      │       ├──► role_inheritance (self-referencing)
       │       └──► role_resource_permissions
       │                    │
       ├──► resources ──────┘
       │
-      ├──► user_app_roles
+      ├──► user_app_role
       │       │
       │       └── references userId from authn-service
       │
       ├──► user_permission_overrides
+      │       │
+      │       └── approval_id (optional) → approval_requests
       │
       ├──► approval_requests
       │       │
@@ -97,31 +98,23 @@
 
 #### `roles`
 
-| Column      | Type         | Constraints          | Description                              |
-|-------------|--------------|----------------------|------------------------------------------|
-| id          | UUID         | PK                   |                                          |
-| app_id      | UUID         | FK → applications    |                                          |
-| name        | VARCHAR(100) | NOT NULL             | e.g., "Admin", "Teacher", "Dean"         |
-| description | TEXT         | NULLABLE             |                                          |
-| is_system   | BOOLEAN      | DEFAULT false        | Cannot be deleted if true                |
-| is_default  | BOOLEAN      | DEFAULT false        | Auto-assigned to new users in this app   |
-| created_at  | TIMESTAMP    | NOT NULL             |                                          |
-| updated_at  | TIMESTAMP    | NOT NULL             |                                          |
-| deleted_at  | TIMESTAMP    | NULLABLE             |                                          |
+| Column         | Type         | Constraints          | Description                                      |
+|----------------|--------------|----------------------|--------------------------------------------------|
+| id             | UUID         | PK                   |                                                  |
+| app_id         | UUID         | FK → applications    |                                                  |
+| name           | VARCHAR(100) | NOT NULL             | e.g., "Admin", "Teacher", "Dean"                 |
+| description    | TEXT         | NULLABLE             |                                                  |
+| parent_role_id | UUID         | FK → roles, NULLABLE | Inherits all permissions from this role          |
+| is_system      | BOOLEAN      | DEFAULT false        | Cannot be deleted if true                        |
+| is_default     | BOOLEAN      | DEFAULT false        | Auto-assigned to new users in this app           |
+| created_at     | TIMESTAMP    | NOT NULL             |                                                  |
+| updated_at     | TIMESTAMP    | NOT NULL             |                                                  |
+| deleted_at     | TIMESTAMP    | NULLABLE             |                                                  |
 
 Unique constraint: `(app_id, name)`
 
----
-
-#### `role_inheritance`
-
-| Column         | Type | Constraints     | Description                           |
-|----------------|------|-----------------|---------------------------------------|
-| child_role_id  | UUID | FK → roles      | The role that inherits                |
-| parent_role_id | UUID | FK → roles      | The role being inherited from         |
-
-PK: `(child_role_id, parent_role_id)`
-> Dean extends Teacher → Dean inherits Teacher's permissions automatically
+> Dean.parent_role_id → Teacher: Dean inherits Teacher's permissions automatically.
+> Only one level of parent is stored per role; resolution walks the full chain at query time.
 
 ---
 
@@ -159,44 +152,48 @@ Valid action values: `CREATE | READ | UPDATE | DELETE | EXPORT | IMPORT` + custo
 
 ---
 
-#### `user_app_roles`
+#### `user_app_role`
 
-| Column      | Type      | Constraints         | Description                                   |
-|-------------|-----------|---------------------|-----------------------------------------------|
-| id          | UUID      | PK                  |                                               |
-| user_id     | UUID      | NOT NULL            | References userId from authn-service          |
-| app_id      | UUID      | FK → applications   |                                               |
-| role_id     | UUID      | FK → roles          |                                               |
-| assigned_by | UUID      | NULLABLE            | userId of who assigned this (admin action)    |
-| assigned_at | TIMESTAMP | NOT NULL            |                                               |
-| revoked_at  | TIMESTAMP | NULLABLE            | Soft revoke                                   |
+| Column      | Type      | Constraints         | Description                                       |
+|-------------|-----------|---------------------|---------------------------------------------------|
+| id          | UUID      | PK                  |                                                   |
+| user_id     | UUID      | NOT NULL            | References userId from authn-service              |
+| app_id      | UUID      | FK → applications   |                                                   |
+| role_id     | UUID      | FK → roles          |                                                   |
+| assigned_by | UUID      | NULLABLE            | userId of who assigned/changed this role          |
+| assigned_at | TIMESTAMP | NOT NULL            |                                                   |
 
-Unique constraint: `(user_id, app_id, role_id)` (a user can't have the same role twice)
+Unique constraint: `(user_id, app_id)` — one role per user per app, enforced at DB level.
+
+> To change a user's role: UPDATE role_id in place (not insert a new row).
+> The old role is captured in the audit log before the update is committed.
 
 ---
 
 #### `user_permission_overrides`
 
-| Column            | Type         | Constraints        | Description                                  |
-|-------------------|--------------|--------------------|----------------------------------------------|
-| id                | UUID         | PK                 |                                              |
-| user_id           | UUID         | NOT NULL           | Target user from authn-service               |
-| app_id            | UUID         | FK → applications  |                                              |
-| resource_id       | UUID         | FK → resources     |                                              |
-| granted_actions   | VARCHAR[]    | NULLABLE           | Actions explicitly granted beyond role       |
-| revoked_actions   | VARCHAR[]    | NULLABLE           | Actions explicitly removed from role         |
-| reason            | TEXT         | NOT NULL           | Why was this override created                |
-| granted_by        | UUID         | NOT NULL           | userId who created this override             |
-| granted_by_email  | VARCHAR(255) | NOT NULL           | Email snapshot at time of grant              |
-| approved_by       | UUID         | NULLABLE           | If approval flow was used                    |
-| approved_by_email | VARCHAR(255) | NULLABLE           | Email snapshot at approval time              |
-| approval_id       | UUID         | FK → approval_requests, NULLABLE |                             |
-| expires_at        | TIMESTAMP    | NULLABLE           | Auto-expires if set                          |
-| status            | ENUM         | NOT NULL           | `ACTIVE` \| `EXPIRED` \| `REVOKED`          |
-| created_at        | TIMESTAMP    | NOT NULL           |                                              |
-| updated_at        | TIMESTAMP    | NOT NULL           |                                              |
+| Column            | Type         | Constraints                      | Description                                  |
+|-------------------|--------------|----------------------------------|----------------------------------------------|
+| id                | UUID         | PK                               |                                              |
+| user_id           | UUID         | NOT NULL                         | Target user from authn-service               |
+| app_id            | UUID         | FK → applications                |                                              |
+| resource_id       | UUID         | FK → resources                   |                                              |
+| granted_actions   | VARCHAR[]    | NULLABLE                         | Actions explicitly granted beyond role       |
+| revoked_actions   | VARCHAR[]    | NULLABLE                         | Actions explicitly removed from role         |
+| reason            | TEXT         | NOT NULL                         | Why was this override created                |
+| granted_by        | UUID         | NOT NULL                         | userId who created this override             |
+| granted_by_email  | VARCHAR(255) | NOT NULL                         | Email snapshot at time of grant              |
+| approved_by       | UUID         | NULLABLE                         | userId of approver (if approval flow used)   |
+| approved_by_email | VARCHAR(255) | NULLABLE                         | Email snapshot of approver                   |
+| approval_id       | UUID         | FK → approval_requests, NULLABLE | Links back to the originating request        |
+| expires_at        | TIMESTAMP    | NULLABLE                         | Auto-expires if set                          |
+| status            | ENUM         | NOT NULL                         | `ACTIVE` \| `EXPIRED` \| `REVOKED`          |
+| created_at        | TIMESTAMP    | NOT NULL                         |                                              |
+| updated_at        | TIMESTAMP    | NOT NULL                         |                                              |
 
-> Only active in NON_STRICT mode. Service blocks creation if app is STRICT.
+> Only active in NON_STRICT mode. Service returns 403 if app is STRICT.
+> For direct grants (no approval): `granted_by` = admin, `approved_by` = null.
+> For approval-based grants: `granted_by` = approver, `approved_by` = approver, `approval_id` set.
 
 ---
 
@@ -206,18 +203,23 @@ Unique constraint: `(user_id, app_id, role_id)` (a user can't have the same role
 |---------------------|--------------|--------------------|------------------------------------------|
 | id                  | UUID         | PK                 |                                          |
 | app_id              | UUID         | FK → applications  |                                          |
-| requester_user_id   | UUID         | NOT NULL           | Who is requesting                        |
+| requester_user_id   | UUID         | NOT NULL           | Who submitted the request                |
+| requester_email     | VARCHAR(255) | NOT NULL           | Email snapshot at time of submission     |
 | target_user_id      | UUID         | NOT NULL           | Who the permission is for (often same)   |
+| target_email        | VARCHAR(255) | NOT NULL           | Email snapshot at time of submission     |
 | resource_id         | UUID         | FK → resources     |                                          |
 | requested_actions   | VARCHAR[]    | NOT NULL           | What actions are being requested         |
 | request_reason      | TEXT         | NOT NULL           |                                          |
 | status              | ENUM         | NOT NULL           | `PENDING` \| `APPROVED` \| `REJECTED`   |
-| reviewed_by         | UUID         | NULLABLE           | Admin who reviewed                       |
-| reviewed_by_email   | VARCHAR(255) | NULLABLE           | Email snapshot                           |
+| reviewed_by         | UUID         | NULLABLE           | userId of admin who reviewed             |
+| reviewed_by_email   | VARCHAR(255) | NULLABLE           | Email snapshot at time of review         |
 | review_note         | TEXT         | NULLABLE           | Rejection reason or approval note        |
 | reviewed_at         | TIMESTAMP    | NULLABLE           |                                          |
 | created_at          | TIMESTAMP    | NOT NULL           |                                          |
 | updated_at          | TIMESTAMP    | NOT NULL           |                                          |
+
+> `requester_email` and `target_email` are fetched from authn-service at submission time.
+> `reviewed_by_email` is fetched from authn-service at review time.
 
 ---
 
@@ -228,20 +230,23 @@ Unique constraint: `(user_id, app_id, role_id)` (a user can't have the same role
 | id                  | UUID         | PK                 |                                             |
 | app_id              | UUID         | FK → applications  |                                             |
 | actor_user_id       | UUID         | NOT NULL           | Who performed the action                    |
-| actor_email         | VARCHAR(255) | NOT NULL           | Email snapshot at log time                  |
+| actor_email         | VARCHAR(255) | NOT NULL           | Email snapshot fetched before write         |
 | target_user_id      | UUID         | NULLABLE           | Affected user (if applicable)               |
-| target_email        | VARCHAR(255) | NULLABLE           | Email snapshot                              |
+| target_email        | VARCHAR(255) | NULLABLE           | Email snapshot fetched before write         |
 | action              | ENUM         | NOT NULL           | See action types below                      |
 | entity_type         | VARCHAR(100) | NOT NULL           | e.g., `role`, `override`, `approval`        |
 | entity_id           | UUID         | NULLABLE           | ID of the affected entity                   |
-| metadata            | JSONB        | NULLABLE           | Old value, new value, contextual details    |
+| metadata            | JSONB        | NULLABLE           | Old value, new value, requestor info, etc.  |
 | ip_address          | VARCHAR(50)  | NULLABLE           |                                             |
 | created_at          | TIMESTAMP    | NOT NULL           |                                             |
+
+> For approval-based overrides, `metadata` includes the requestor's userId and email snapshot
+> so the full chain (requestor → approver → target) is readable from a single log entry.
 
 Audit action ENUM values:
 ```
 ROLE_CREATED          ROLE_UPDATED          ROLE_DELETED
-ROLE_ASSIGNED         ROLE_REVOKED
+ROLE_ASSIGNED         ROLE_CHANGED          ROLE_REMOVED
 PERMISSION_SET        PERMISSION_UPDATED    PERMISSION_REMOVED
 OVERRIDE_CREATED      OVERRIDE_REVOKED
 APPROVAL_REQUESTED    APPROVAL_APPROVED     APPROVAL_REJECTED
@@ -255,28 +260,29 @@ APP_MODE_CHANGED
 When `GET /apps/:appSlug/users/:userId/permissions` or `POST /evaluate` is called:
 
 ```
-Step 1: Fetch all active roles for (userId, appId)
-        SELECT * FROM user_app_roles
-        WHERE user_id = ? AND app_id = ? AND revoked_at IS NULL
+Step 1: Fetch the user's single assigned role for (userId, appId)
+        SELECT * FROM user_app_role
+        WHERE user_id = ? AND app_id = ?
 
-Step 2: For each role, fetch role_resource_permissions
-        Include inherited parent roles recursively (role_inheritance)
+Step 2: Walk the role's parent chain via parent_role_id until null
+        e.g., Dean → Teacher → null
+        Collect role_resource_permissions for each role in the chain
 
-Step 3: Merge all permissions by resource (union of actions)
-        /reports  → [READ, EXPORT]          (from Teacher role)
-        /students → [READ, UPDATE, CREATE]   (from Teacher role)
-        /finance  → [READ]                   (inherited from Dean → Teacher)
+Step 3: Merge permissions by resource (child role wins on conflict)
+        /reports  → [READ, EXPORT]          (from Teacher, inherited by Dean)
+        /students → [READ, UPDATE, CREATE]   (from Teacher, inherited by Dean)
+        /finance  → [READ, EXPORT]           (Dean's own permissions on this resource)
 
 Step 4: If app mode = NON_STRICT, apply user_permission_overrides
-        - granted_actions are ADDED on top
-        - revoked_actions are REMOVED even if role grants them
-        - Skip overrides where expires_at < NOW()
+        - granted_actions are ADDED on top of the merged role permissions
+        - revoked_actions are REMOVED even if the role chain grants them
+        - Skip overrides where expires_at < NOW() or status != ACTIVE
 
 Step 5: Return resolved effective permission map
         {
           "/reports":  ["READ", "EXPORT", "IMPORT"],  ← IMPORT added by override
           "/students": ["READ", "UPDATE"],             ← CREATE revoked by override
-          "/finance":  ["READ"]
+          "/finance":  ["READ", "EXPORT"]              ← unchanged from role chain
         }
 
 Step 6: If called via /evaluate with a specific resource + action:
@@ -285,7 +291,43 @@ Step 6: If called via /evaluate with a specific resource + action:
 
 ---
 
-## 4. STRICT vs NON_STRICT Flow
+## 4. Fetch-Before-Mutate Pattern
+
+Every operation that writes to the database and involves a user identity must follow this order:
+
+```
+ Incoming request (assign role / create override / approve / reject)
+      │
+      ▼
+ Validate request payload and app mode
+      │
+      ▼
+ Fetch identity snapshot(s) from authn-service
+      │   GET <authn-service>/internal/users/:userId
+      │   Headers: { X-Internal-Secret: <shared-secret> }
+      │
+      │   For role assignment:   fetch actor + target
+      │   For direct override:   fetch actor (granter) + target user
+      │   For approval submit:   fetch requestor + target user
+      │   For approval review:   fetch approver (reviewer)
+      │
+      ▼
+ Write to database (override / approval / role record)
+      │
+      ▼
+ Write audit_log with all captured email snapshots
+      │
+      ▼
+ Return response
+```
+
+> Identity snapshots are stored as plain text columns (e.g., `actor_email`, `granted_by_email`).
+> They are never foreign keys back to the auth service. If a user changes their email later,
+> all historical records remain accurate — they reflect what the email was at the time of the action.
+
+---
+
+## 5. STRICT vs NON_STRICT Flow
 
 ### STRICT Mode Flow
 
@@ -297,81 +339,110 @@ Step 6: If called via /evaluate with a specific resource + action:
       │         { userId, appSlug, resource, action }
       │
       ▼
- Fetch user roles (user_app_roles)
+ Fetch user's assigned role (user_app_role)
       │
       ▼
- Fetch role permissions (role_resource_permissions)
+ Walk role inheritance chain, collect permissions
       │
       ▼
- Check if action is in role's permission set
+ Check if action is in resolved permission set
       │
       ├── YES → { allowed: true, reason: "role:RoleName" }
       │
       └── NO  → { allowed: false, reason: "role:RoleName has no access" }
 
  NOTE: No overrides are checked in STRICT mode.
-       If permission is not in the role, it's denied. Period.
+       If permission is not in the role chain, it is denied. Period.
 ```
 
-### NON_STRICT Mode Flow (No Approval Required)
+### NON_STRICT Mode Flow — Direct Grant (No Approval)
 
 ```
- Admin Panel → POST /apps/:appSlug/users/:userId/overrides
-      │         { resourceId, grantedActions, revokedActions, reason }
+ Admin → POST /apps/:appSlug/users/:userId/overrides
+      │   { resourceId, grantedActions, revokedActions, reason }
       │
       ▼
  Validate app is NON_STRICT (403 if STRICT)
+      │
+      ▼
+ Fetch identity snapshots:
+      actor (admin granting) → granted_by + granted_by_email
+      target (user receiving) → stored in audit log
       │
       ▼
  Create user_permission_overrides record
       │
       ▼
  Write audit_log:
-      OVERRIDE_CREATED
-      actorUserId, actorEmail (fetched from authn-service)
-      targetUserId, targetEmail
-      metadata: { resource, grantedActions, revokedActions, reason }
+      action:      OVERRIDE_CREATED
+      actor:       admin userId + email snapshot
+      target:      target userId + email snapshot
+      metadata:    { resource, grantedActions, revokedActions, reason }
       │
       ▼
- Next /evaluate call will include override in resolution
+ Next /evaluate call includes override in resolution
 ```
 
-### NON_STRICT Mode Flow (With Approval Required)
+### NON_STRICT Mode Flow — With Approval Required
 
 ```
- User / Admin → POST /apps/:appSlug/approvals
-      │          { targetUserId, resourceId, requestedActions, reason }
+ Requestor → POST /apps/:appSlug/approvals
+      │        { targetUserId, resourceId, requestedActions, reason }
       │
       ▼
  Validate app is NON_STRICT + requireApproval = true
+      │
+      ▼
+ Fetch identity snapshots:
+      requestor → requester_user_id + requester_email
+      target    → target_user_id + target_email
       │
       ▼
  Create approval_requests record  [status = PENDING]
       │
       ▼
  Write audit_log: APPROVAL_REQUESTED
+      actor: requestor, target: target user
       │
       ▼
- Reviewer → GET /apps/:appSlug/approvals   (see pending queue)
+ Approver → GET /apps/:appSlug/approvals   (review pending queue)
       │
       ├── APPROVE: PATCH /apps/:appSlug/approvals/:id/approve
       │      │
       │      ▼
-      │   Auto-create user_permission_overrides (status = ACTIVE)
+      │   Fetch approver identity snapshot → reviewed_by + reviewed_by_email
+      │      │
+      │      ▼
+      │   Auto-create user_permission_overrides:
+      │       granted_by       = approver userId
+      │       granted_by_email = approver email snapshot
+      │       approved_by      = approver userId
+      │       approval_id      = this approval_requests.id
+      │      │
+      │      ▼
       │   Update approval_requests (status = APPROVED, reviewed_by, reviewed_at)
       │   Write audit_log: APPROVAL_APPROVED
+      │       actor:    approver userId + email
+      │       target:   target userId + email
+      │       metadata: { requestorUserId, requestorEmail, resource, grantedActions }
       │
       └── REJECT: PATCH /apps/:appSlug/approvals/:id/reject  { note }
              │
              ▼
-          Update approval_requests (status = REJECTED, review_note)
+          Fetch approver identity snapshot
+             │
+             ▼
+          Update approval_requests (status = REJECTED, review_note, reviewed_by)
           Write audit_log: APPROVAL_REJECTED
+              actor:    approver userId + email
+              target:   target userId + email
+              metadata: { requestorUserId, requestorEmail, review_note }
           No override created
 ```
 
 ---
 
-## 5. AuthZ Token Generation Flow
+## 6. AuthZ Token Generation Flow
 
 ```
  Consumer Service / API Gateway
@@ -384,16 +455,16 @@ Step 6: If called via /evaluate with a specific resource + action:
  authz-service validates X-App-Secret against applications.app_secret
       │
       ▼
- Run permission resolution algorithm (Steps 1–5 above)
+ Run permission resolution algorithm (Steps 1–5 from Section 3)
       │
       ▼
  Sign JWT using RS256 private key:
 
  Header:  { alg: "RS256", typ: "JWT" }
  Payload: {
-             sub:  "user-uuid",
+             sub:     "user-uuid",
              appSlug: "school-app",
-             roles: ["Teacher", "Adviser"],
+             role:    "Teacher",
              permissions: {
                "/reports":   ["READ", "EXPORT"],
                "/students":  ["READ", "UPDATE"],
@@ -410,32 +481,45 @@ Step 6: If called via /evaluate with a specific resource + action:
       │
       ▼
  Consumer caches token and attaches it to downstream requests.
- Any service can verify signature offline using:
+ Any service can verify the signature offline using:
 
       GET /tokens/public-key  → returns RSA public key (PEM format)
 ```
 
 ---
 
-## 6. Inter-Service Communication
+## 7. Inter-Service Communication
 
 ```
- nestjs-authorization-service communicates with nestjs-authentication-service
- only to fetch user identity snapshots for audit logs and override records.
+ nestjs-authorization-service calls nestjs-authentication-service
+ ONLY to fetch user identity snapshots before writing any mutation.
 
- Internal call (server-to-server):
+ It never calls the auth service for reads (evaluation, token generation)
+ — only for writes (assignments, overrides, approvals, audit logs).
+
+ Internal call pattern:
       GET <authn-service>/internal/users/:userId
       Headers: { X-Internal-Secret: <shared-secret> }
 
       Response: { id, email, username, displayName }
 
- This email is captured at the time of the action and stored as a snapshot.
- If the user later changes their email, the audit log still reflects what it was.
+ The X-Internal-Secret is a shared env variable between both services.
+ The /internal/* routes on the auth service reject any request without it.
+
+ Snapshots captured:
+      actor_email         → who performed the action
+      target_email        → who was affected
+      requester_email     → who submitted an approval request
+      reviewed_by_email   → who reviewed an approval
+      granted_by_email    → who granted a direct override
+
+ All snapshots are plain text stored at write time.
+ If a user changes their email later, historical records remain accurate.
 ```
 
 ---
 
-## 7. Module Dependency Graph
+## 8. Module Dependency Graph
 
 ```
  ┌────────────┐
@@ -450,9 +534,9 @@ Step 6: If called via /evaluate with a specific resource + action:
        │
        ├─► PermissionsModule ────────────► RolesModule + ResourcesModule
        │
-       ├─► UserRolesModule ──────────────► RolesModule + ApplicationsModule
+       ├─► UserRoleModule ───────────────► RolesModule + ApplicationsModule
        │
-       ├─► OverridesModule ──────────────► UserRolesModule + ResourcesModule
+       ├─► OverridesModule ──────────────► UserRoleModule + ResourcesModule
        │        └─ gated: NON_STRICT only
        │
        ├─► ApprovalsModule ──────────────► OverridesModule
@@ -460,14 +544,14 @@ Step 6: If called via /evaluate with a specific resource + action:
        │
        ├─► AuditModule ──────────────────► (subscribed to all above via events)
        │
-       ├─► EvaluateModule ───────────────► UserRolesModule + OverridesModule
+       ├─► EvaluateModule ───────────────► UserRoleModule + OverridesModule
        │
        └─► TokensModule ─────────────────► EvaluateModule
 ```
 
 ---
 
-## 8. API Endpoint Summary
+## 9. API Endpoint Summary
 
 ```
 APPLICATIONS
@@ -483,8 +567,8 @@ ROLES
   GET    /v1/apps/:slug/roles/:roleId
   PATCH  /v1/apps/:slug/roles/:roleId
   DELETE /v1/apps/:slug/roles/:roleId
-  POST   /v1/apps/:slug/roles/:roleId/extend/:parentRoleId
-  DELETE /v1/apps/:slug/roles/:roleId/parent/:parentRoleId
+  PATCH  /v1/apps/:slug/roles/:roleId/parent/:parentRoleId  ← set parent (inheritance)
+  DELETE /v1/apps/:slug/roles/:roleId/parent               ← remove parent
 
 RESOURCES
   POST   /v1/apps/:slug/resources
@@ -498,10 +582,11 @@ ROLE PERMISSIONS
   PUT    /v1/apps/:slug/roles/:roleId/resources/:resourceId/permissions
   DELETE /v1/apps/:slug/roles/:roleId/resources/:resourceId/permissions
 
-USER ROLES
-  POST   /v1/apps/:slug/users/:userId/roles
-  GET    /v1/apps/:slug/users/:userId/roles
-  DELETE /v1/apps/:slug/users/:userId/roles/:roleId
+USER ROLE
+  POST   /v1/apps/:slug/users/:userId/role          ← assign role
+  GET    /v1/apps/:slug/users/:userId/role          ← get current role
+  PATCH  /v1/apps/:slug/users/:userId/role          ← change role (audit logged)
+  DELETE /v1/apps/:slug/users/:userId/role          ← remove role
   GET    /v1/apps/:slug/users/:userId/permissions   ← resolved effective permissions
 
 OVERRIDES (NON_STRICT only)
@@ -530,14 +615,16 @@ TOKENS
 
 ---
 
-## 9. Security Model
+## 10. Security Model
 
 | Concern              | Strategy                                                          |
 |----------------------|-------------------------------------------------------------------|
 | Inter-service auth   | `X-App-Secret` header (hashed with bcrypt, per app)              |
+| Internal routes      | `X-Internal-Secret` header on authn-service `/internal/*` routes |
 | AuthZ token signing  | RS256 asymmetric JWT (private key signs, public key verifies)     |
 | Token expiry         | Short-lived (15 min), consumer must refresh                       |
 | Audit immutability   | `audit_logs` table has no UPDATE or DELETE allowed via API        |
 | STRICT enforcement   | Override and approval endpoints return 403 if app.mode = STRICT   |
 | Soft deletes only    | All entity deletes use `deleted_at` (TypeORM soft-remove)         |
-| Email snapshot       | Auth service email captured at action time, not joined at query   |
+| Email snapshot       | Fetched from auth service before every write, never joined later  |
+| Fetch-before-mutate  | No write proceeds without first resolving involved user identities|

@@ -45,15 +45,16 @@ additional permissions — either directly or through an approval workflow.
 
 - Roles still define defaults
 - Users can be granted extra permissions beyond their role
-- Every override is recorded with **who granted it and why**
+- Every override is recorded with **who requested it, who approved it, and why**
 - Optional approval flow: requests can require admin sign-off before taking effect
 - Example: A teacher requesting temporary access to finance reports
 
 ### Role Management
 - Create and manage roles per application
-- Assign multiple roles to a single user (multi-role support, unlike your monolith)
+- Each user has exactly **one role per application** — simpler to audit, simpler to reason about
 - Mark roles as system-level (undeletable) or default (auto-assigned on registration)
-- Role inheritance is supported (a role can extend another)
+- Role inheritance is supported via a `parent_role_id` — a role extends one parent, inheriting
+  all its permissions (e.g., Dean extends Teacher, getting Teacher's access plus its own)
 
 ### Resource Management
 - Resources represent anything a user can act on: routes, modules, pages, API endpoints, features
@@ -68,29 +69,36 @@ additional permissions — either directly or through an approval workflow.
 ### User Permission Overrides (NON_STRICT only)
 - Grant or revoke specific permissions for an individual user on specific resources
 - Requires a reason to be recorded
-- Tracks who performed the override (by user ID, resolved to email via auth service)
+- Always involves at least one responsible party: the admin who granted it directly, or both the
+  user who requested it and the admin who approved it in the approval workflow
+- Before any override is written, the latest identity of all involved parties is fetched from
+  the auth service and stored as a snapshot
 - Overrides can have expiration dates
 
 ### Approval Workflow (NON_STRICT + Approval Mode)
-- Users or admins can submit permission requests
-- Requests go through a review queue
-- Reviewers can approve, reject, or modify the request
-- Upon approval, the override is automatically applied and logged
+- Users or admins submit a permission request (`requestor`)
+- Requests go through a review queue visible to admins
+- An admin reviews and approves or rejects (`approver`)
+- Upon approval, the override is automatically created and both parties are recorded
+- Upon rejection, no override is created but the rejected request is still logged
 
 ### Audit Logging
-- Every authorization change is logged: role assignments, overrides, approvals, rejections
-- Logs capture actor identity (user ID + email snapshot from auth service)
+- Every authorization mutation is logged before it is committed:
+  role assignments, overrides, approvals, rejections, role changes
+- For approval-based overrides, both the `requestor` and `approver` are captured separately
+- Logs store email snapshots fetched from the auth service at the time of the action —
+  if an email changes later, historical logs remain accurate
 - Logs are queryable per application, per user, or per resource
-- Designed to answer: *"Why does this user have access to this?"*
+- Designed to answer: *"Who requested this, who approved it, and why does this user have access?"*
 
 ### Authorization Token Generation
 - Expose a signed JWT containing a user's resolved effective permissions for a given app
 - Any API gateway or consumer service can validate these tokens offline (using public key)
 - Tokens are short-lived; consumers can cache and re-fetch as needed
-- Payload includes: `userId`, `appId`, `roles[]`, `effectivePermissions[]`
+- Payload includes: `userId`, `appSlug`, `role`, `effectivePermissions`
 
 ### Permission Evaluation Endpoint
-- A single endpoint: `POST /evaluate` that accepts `userId`, `appId`, `resource`, `action`
+- A single endpoint: `POST /evaluate` that accepts `userId`, `appSlug`, `resource`, `action`
 - Returns: `{ allowed: true | false, reason: string }`
 - Can be called by API gateways as middleware before routing requests
 

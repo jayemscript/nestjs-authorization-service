@@ -53,8 +53,7 @@ A phase is only started when the previous one is stable and tested.
 **Goal:** Define roles per registered application.
 
 ### Entities
-- `Role`
-- `RoleInheritance` (for role extending another role)
+- `Role` (includes `parent_role_id` self-referencing FK for single-level inheritance)
 
 ### Features
 - `POST /apps/:appSlug/roles` — Create a role for an app
@@ -62,7 +61,8 @@ A phase is only started when the previous one is stable and tested.
 - `GET /apps/:appSlug/roles/:roleId` — Get role details
 - `PATCH /apps/:appSlug/roles/:roleId` — Update role
 - `DELETE /apps/:appSlug/roles/:roleId` — Soft delete (only non-system roles)
-- `POST /apps/:appSlug/roles/:roleId/extend/:parentRoleId` — Set role inheritance
+- `PATCH /apps/:appSlug/roles/:roleId/parent/:parentRoleId` — Set parent role (inheritance)
+- `DELETE /apps/:appSlug/roles/:roleId/parent` — Remove parent role
 - Roles flagged as `isSystem = true` cannot be deleted
 - Roles flagged as `isDefault = true` are auto-assigned to new users of that app
 
@@ -87,6 +87,7 @@ A phase is only started when the previous one is stable and tested.
 
 - `POST /apps/:appSlug/roles/:roleId/resources/:resourceId/permissions` — Assign permissions
 - `GET /apps/:appSlug/roles/:roleId/permissions` — View all role permissions (all resources)
+- `PUT /apps/:appSlug/roles/:roleId/resources/:resourceId/permissions` — Update permissions
 - `DELETE /apps/:appSlug/roles/:roleId/resources/:resourceId/permissions` — Revoke permissions
 
 Permission actions stored as array of enum strings per role-resource pair:
@@ -98,44 +99,50 @@ Permission actions stored as array of enum strings per role-resource pair:
 
 ## Phase 4 — User-Role Assignment
 
-**Goal:** Assign roles to users (identified by their UUID from the auth service).
+**Goal:** Assign a single role per user per application (identified by UUID from the auth service).
 
 ### Entities
-- `UserAppRole` (userId from authn-service, appId, roleId, assignedBy, assignedAt)
+- `UserAppRole` (userId, appId, roleId — unique on `(user_id, app_id)`, one role per user per app)
 
 ### Features
-- `POST /apps/:appSlug/users/:userId/roles` — Assign role(s) to a user
-- `GET /apps/:appSlug/users/:userId/roles` — Get all roles for a user in this app
-- `DELETE /apps/:appSlug/users/:userId/roles/:roleId` — Revoke a role
+- `POST /apps/:appSlug/users/:userId/role` — Assign a role to a user
+- `GET /apps/:appSlug/users/:userId/role` — Get the user's current role in this app
+- `PATCH /apps/:appSlug/users/:userId/role` — Change the user's role (logs old → new in audit)
+- `DELETE /apps/:appSlug/users/:userId/role` — Remove the user's role
 - `GET /apps/:appSlug/users/:userId/permissions` — Resolve and return effective permissions
-  (merges all role permissions, respects role inheritance, applies overrides if NON_STRICT)
+  (walks role → parent role chain, applies overrides if NON_STRICT)
 
 > **Note:** User identity (email, username) is NOT stored here. Only `userId` UUID from
-> `nestjs-authentication-service`. Email/username is fetched from auth service for audit logs.
+> `nestjs-authentication-service`. Before any role assignment or change, the service fetches
+> the latest identity snapshot of both the actor and the target from the auth service,
+> then proceeds with the DB write and audit log.
 
-**Deliverable:** User-role CRUD, effective permission resolution.
+**Deliverable:** User-role assignment (single role per app), effective permission resolution.
 
 ---
 
 ## Phase 5 — User Permission Overrides (NON_STRICT Mode)
 
-**Goal:** Allow extending or restricting individual user permissions beyond their assigned roles.
+**Goal:** Allow extending or restricting individual user permissions beyond their assigned role.
 
 ### Entities
 - `UserPermissionOverride`
 
 ### Features
-- `POST /apps/:appSlug/users/:userId/overrides` — Grant or revoke specific permission override
+- `POST /apps/:appSlug/users/:userId/overrides` — Directly grant or revoke a permission override
   (requires: `resourceId`, `grantedActions[]`, `revokedActions[]`, `reason`, `expiresAt?`)
 - `GET /apps/:appSlug/users/:userId/overrides` — List all active overrides for a user
 - `DELETE /apps/:appSlug/users/:userId/overrides/:overrideId` — Remove an override
 
-Business Rules:
+### Business Rules
 - Blocked entirely if app mode is `STRICT` (returns 403 with reason)
 - `grantedActions` and `revokedActions` can coexist
   (e.g., grant `EXPORT` but revoke `DELETE` even if the role has it)
 - Overrides with `expiresAt` are auto-ignored after expiry (no cleanup needed, just filtered)
 - Override resolution happens in the permission evaluation step
+- Before writing the override, the service fetches identity snapshots of:
+  - The **actor** (admin who is granting) — stored as `granted_by` + `granted_by_email`
+  - The **target user** — stored in the linked audit log
 
 **Deliverable:** Per-user permission override system, gated by app mode.
 
@@ -143,38 +150,45 @@ Business Rules:
 
 ## Phase 6 — Approval Workflow (NON_STRICT + requireApproval)
 
-**Goal:** Request-review-approve flow for permission overrides.
+**Goal:** Two-party request-review-approve flow for permission overrides.
 
 ### Entities
 - `ApprovalRequest`
 
 ### Features
 - `POST /apps/:appSlug/approvals` — Submit a permission request
-  (requester userId, resourceId, requestedActions[], reason)
+  (requestor userId, resourceId, requestedActions[], reason)
 - `GET /apps/:appSlug/approvals` — List all requests (filterable by status, userId)
 - `GET /apps/:appSlug/approvals/:requestId` — Get request details
 - `PATCH /apps/:appSlug/approvals/:requestId/approve` — Approve and auto-create override
 - `PATCH /apps/:appSlug/approvals/:requestId/reject` — Reject with note
 
-Business Rules:
+### Business Rules
 - Only active in `NON_STRICT` mode with `requireApproval = true`
-- On approval, `UserPermissionOverride` is automatically created
-- On rejection, no override is created
-- Reviewer identity is captured
+- Two parties are always involved and both are captured:
+  - `requestor` — the user who submitted the approval request
+  - `approver` — the admin who reviewed and approved or rejected it
+- Flow order:
+  1. Requestor submits → fetch requestor identity snapshot → save request record
+  2. Approver reviews → fetch approver identity snapshot
+  3. On approve: auto-create `UserPermissionOverride` with both party snapshots → audit log
+  4. On reject: update request status + note → audit log (no override created)
+- On approval, `UserPermissionOverride` is automatically created with `approval_id` linking back
+- Reviewer identity is always captured regardless of approve or reject
 
-**Deliverable:** Full approval queue with approve/reject workflow.
+**Deliverable:** Full two-party approval queue with approve/reject workflow.
 
 ---
 
 ## Phase 7 — Audit Logging
 
-**Goal:** Immutable log of every authorization change.
+**Goal:** Immutable log of every authorization mutation, with full identity capture.
 
 ### Entities
 - `AuditLog`
 
-### Triggers (auto-logged via service hooks)
-- User role assigned / revoked
+### Triggers (auto-logged via service hooks, always after identity fetch, before DB commit)
+- User role assigned / changed / removed
 - Permission override created / deleted
 - Approval request submitted / approved / rejected
 - Role permission updated
@@ -184,14 +198,17 @@ Business Rules:
 - `GET /apps/:appSlug/audit-logs` — Query audit logs (filterable by actor, target user, action, date range)
 - `GET /apps/:appSlug/users/:userId/audit-logs` — All logs related to a specific user
 
-Captured per entry:
-- `actorUserId`, `actorEmailSnapshot` (fetched from auth service at log time)
-- `targetUserId`, `targetEmailSnapshot`
-- `action` (ENUM)
-- `metadata` (JSONB: what changed, old value, new value)
+### Captured per entry
+- `actorUserId` + `actorEmailSnapshot` — who performed the action (fetched from auth service)
+- `targetUserId` + `targetEmailSnapshot` — who was affected (fetched from auth service)
+- `action` (ENUM) — what happened
+- `metadata` (JSONB) — old value, new value, requestor identity (for approval-based overrides)
 - `createdAt`
 
-**Deliverable:** Full audit trail, read-only query endpoints.
+> For approval-based overrides, the `metadata` JSONB also stores the requestor's userId and
+> email snapshot so the full chain — requestor → approver → target — is traceable from one log entry.
+
+**Deliverable:** Full audit trail with identity snapshots, read-only query endpoints.
 
 ---
 
@@ -204,8 +221,8 @@ Captured per entry:
 #### Evaluation Endpoint
 - `POST /evaluate`
   - Body: `{ userId, appSlug, resource, action }`
-  - Returns: `{ allowed: boolean, reason: string, resolvedRoles: string[] }`
-  - Resolves in order: User roles → Role inheritance → Resource permissions → Overrides
+  - Returns: `{ allowed: boolean, reason: string, resolvedRole: string }`
+  - Resolves in order: User role → Role inheritance chain → Resource permissions → Overrides
 
 #### AuthZ Token Generation
 - `POST /tokens/generate`
@@ -215,13 +232,13 @@ Captured per entry:
     {
       "sub": "<userId>",
       "appSlug": "<slug>",
-      "roles": ["Teacher", "Adviser"],
+      "role": "Teacher",
       "permissions": {
         "/reports": ["READ", "EXPORT"],
         "/students": ["READ", "UPDATE"]
       },
-      "iat": ...,
-      "exp": ...
+      "iat": "...",
+      "exp": "..."
     }
     ```
   - Consumer services verify using the public key (exposed at `GET /tokens/public-key`)
